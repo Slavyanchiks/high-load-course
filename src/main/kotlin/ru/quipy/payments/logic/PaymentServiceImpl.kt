@@ -12,6 +12,8 @@ class PaymentSystemImpl(
 
     override fun tryReserve(deadline: Long) = account.tryReserve(deadline)
 
+    override fun cancelReservation() = account.cancelReservation()
+
     override fun submitPaymentRequest(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long) =
         account.performPaymentAsync(paymentId, amount, paymentStartedAt, deadline)
 }

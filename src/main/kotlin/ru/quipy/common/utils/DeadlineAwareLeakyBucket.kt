@@ -36,6 +36,12 @@ class DeadlineAwareLeakyBucket(
             return now
         }
     }
+    
+    @Synchronized
+    fun cancelReservation() {
+        check(waiting > 0) { "No pending reservation to cancel" }
+        waiting--
+    }
 
     @Synchronized
     fun waiting() = waiting

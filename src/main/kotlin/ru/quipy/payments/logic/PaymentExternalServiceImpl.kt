@@ -1,6 +1,7 @@
 package ru.quipy.payments.logic
 
 import io.micrometer.core.instrument.MeterRegistry
+import io.micrometer.core.instrument.binder.jvm.ExecutorServiceMetrics
 import org.slf4j.LoggerFactory
 import ru.quipy.common.utils.DeadlineAwareLeakyBucket
 import ru.quipy.common.utils.NamedThreadFactory
@@ -10,12 +11,12 @@ import ru.quipy.payments.api.PaymentAggregate
 import ru.quipy.payments.metrics.PaymentAccountMetrics
 import java.time.Duration
 import java.util.*
-import java.util.concurrent.Executors
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.LinkedBlockingQueue
 import kotlin.concurrent.thread
 
 
-// Совет: время всегда храните в Duration
 class PaymentExternalSystemAdapterImpl(
     private val properties: PaymentAccountProperties,
     paymentESService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>,
@@ -59,7 +60,19 @@ class PaymentExternalSystemAdapterImpl(
     )
 
     private val queue = LinkedBlockingQueue<Payment>()
-    private val senders = Executors.newCachedThreadPool(NamedThreadFactory("payment-sender-$accountName"))
+    private val senders = ExecutorServiceMetrics.monitor(
+        meterRegistry,
+        ThreadPoolExecutor(
+            parallelRequests,
+            parallelRequests,
+            0L,
+            TimeUnit.MILLISECONDS,
+            LinkedBlockingQueue(parallelRequests),
+            NamedThreadFactory("payment-sender-$accountName"),
+            ThreadPoolExecutor.AbortPolicy(),
+        ),
+        "payment-sender-$accountName",
+    )
 
     private val metrics = PaymentAccountMetrics(
         registry = meterRegistry,
@@ -92,6 +105,8 @@ class PaymentExternalSystemAdapterImpl(
 
     override fun tryReserve(deadline: Long): Long? = bucket.tryReserve(deadline)
 
+    override fun cancelReservation() = bucket.cancelReservation()
+
     override fun performPaymentAsync(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long) {
         queue.put(
             Payment(
@@ -109,10 +124,19 @@ class PaymentExternalSystemAdapterImpl(
     private fun dispatchNext() {
         val payment = queue.take()
         ongoingWindow.acquire()
-        val sentAt = bucket.awaitSlot()
-        metrics.recordQueueWait(Duration.ofMillis(sentAt - payment.enqueuedAt))
-
-        senders.execute { executePayment(payment, sentAt) }
+        var slotConsumed = false
+        try {
+            val sentAt = bucket.awaitSlot()
+            slotConsumed = true
+            metrics.recordQueueWait(Duration.ofMillis(sentAt - payment.enqueuedAt))
+            senders.execute { executePayment(payment, sentAt) }
+        } catch (e: Exception) {
+            ongoingWindow.release()
+            if (!slotConsumed) bucket.cancelReservation()
+            logger.error("[$accountName] Failed to dispatch payment ${payment.id}", e)
+            completePayment(payment, success = false, reason = "Failed to dispatch payment.")
+            if (e is InterruptedException) Thread.currentThread().interrupt()
+        }
     }
 
     private fun executePayment(payment: Payment, sentAt: Long) {

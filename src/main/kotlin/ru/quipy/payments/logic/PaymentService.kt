@@ -6,6 +6,8 @@ import java.util.*
 interface PaymentService {
     fun tryReserve(deadline: Long): Long?
 
+    fun cancelReservation()
+
     /**
      * Отправить запрос на оплату во внешний сервис.
      */
@@ -20,6 +22,8 @@ interface PaymentService {
  */
 interface PaymentExternalSystemAdapter {
     fun tryReserve(deadline: Long): Long?
+
+    fun cancelReservation()
 
     fun performPaymentAsync(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long)
 
