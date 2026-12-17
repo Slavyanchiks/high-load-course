@@ -1,7 +1,6 @@
 package ru.quipy.payments.logic
 
 import io.micrometer.core.instrument.Counter
-import io.micrometer.core.instrument.Timer
 import io.micrometer.core.instrument.binder.jvm.ExecutorServiceMetrics
 import io.micrometer.core.instrument.MeterRegistry
 import org.slf4j.Logger
@@ -9,8 +8,6 @@ import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.stereotype.Service
 import ru.quipy.common.utils.NamedThreadFactory
-import ru.quipy.payments.metrics.P95
-import ru.quipy.payments.metrics.P99
 import java.util.*
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.RejectedExecutionException
@@ -39,15 +36,7 @@ class OrderPayer(meterRegistry: MeterRegistry) {
         LinkedBlockingQueue(SUBMISSION_QUEUE_CAPACITY),
         NamedThreadFactory("payment-submission-executor"),
         ThreadPoolExecutor.AbortPolicy()
-    ).let { executor ->
-        listOf("executor", "executor.idle").forEach { name ->
-            Timer.builder(name)
-                .tag("name", "payment-submission")
-                .publishPercentiles(P95, P99)
-                .register(meterRegistry)
-        }
-        ExecutorServiceMetrics.monitor(meterRegistry, executor, "payment-submission")
-    }
+    ).let { ExecutorServiceMetrics.monitor(meterRegistry, it, "payment-submission") }
 
     private val acceptedPayments = Counter.builder("payment.incoming").tag("result", "accepted").register(meterRegistry)
     private val rejectedPayments = Counter.builder("payment.incoming").tag("result", "rejected").register(meterRegistry)

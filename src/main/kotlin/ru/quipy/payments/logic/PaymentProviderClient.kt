@@ -18,6 +18,7 @@ internal class PaymentProviderClient(
     private val serviceName: String,
     private val token: String,
     private val accountName: String,
+    private val attemptTimeout: Duration,
     private val metrics: PaymentAccountMetrics,
     private val client: HttpClient,
 ) {
@@ -42,10 +43,8 @@ internal class PaymentProviderClient(
         attempt: Int,
     ): CompletableFuture<ExternalSysResponse> {
         val remaining = deadline - now()
-        if (remaining <= 0) {
-            metrics.recordAttemptRejectedByDeadline()
-            return CompletableFuture.failedFuture(PermanentPaymentException("Deadline exceeded."))
-        }
+        if (remaining <= 0) return CompletableFuture.failedFuture(DeadlineExceededException())
+        val timeoutMs = minOf(remaining, attemptTimeout.toMillis())
         val request = client.POST("http://$hostPort/external/process")
             .param("serviceName", serviceName)
             .param("token", token)
@@ -53,8 +52,8 @@ internal class PaymentProviderClient(
             .param("transactionId", transactionId.toString())
             .param("paymentId", paymentId.toString())
             .param("amount", amount.toString())
-            .param("timeout", Duration.ofMillis(remaining).toString())
-            .timeout(remaining, TimeUnit.MILLISECONDS)
+            .param("timeout", Duration.ofMillis(timeoutMs).toString())
+            .timeout(timeoutMs, TimeUnit.MILLISECONDS)
 
         if (attempt > 1) metrics.recordRetrySent()
         val started = System.nanoTime()

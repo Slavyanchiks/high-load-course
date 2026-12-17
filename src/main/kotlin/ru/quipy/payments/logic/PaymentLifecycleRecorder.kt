@@ -39,9 +39,7 @@ internal class PaymentLifecycleRecorder(
             }
             paymentESService.create(command = events)
         } finally {
-            val duration = Duration.ofNanos(System.nanoTime() - start)
-            createTimer.record(duration)
-            submitTimer.record(duration)
+            createTimer.record(Duration.ofNanos(System.nanoTime() - start))
         }
     }
 

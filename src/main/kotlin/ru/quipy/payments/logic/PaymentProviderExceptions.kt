@@ -9,3 +9,5 @@ internal class PermanentPaymentException(
     message: String,
     cause: Throwable? = null,
 ) : RuntimeException(message, cause)
+
+internal class DeadlineExceededException : RuntimeException("Deadline exceeded.")

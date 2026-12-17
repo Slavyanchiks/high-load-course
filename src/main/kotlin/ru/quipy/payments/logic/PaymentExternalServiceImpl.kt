@@ -31,9 +31,11 @@ class PaymentExternalSystemAdapterImpl(
         val logger = LoggerFactory.getLogger(PaymentExternalSystemAdapter::class.java)
 
         private const val COMPLETION_THREADS = 24
-        private const val REQUESTS_PER_WINDOW = 21
         private const val MAX_ATTEMPTS = 4
-        private val RATE_WINDOW = Duration.ofMillis(20)
+        private const val MAX_REQUESTS_PER_WINDOW = 21
+        private const val MIN_REQUESTS_PER_WINDOW = 2
+        private val PROVIDER_WINDOW = Duration.ofMillis(1010)
+        private val ATTEMPT_TIMEOUT_MARGIN = Duration.ofMillis(250)
         private val ADMISSION_MARGIN = Duration.ofMillis(50)
     }
 
@@ -42,11 +44,9 @@ class PaymentExternalSystemAdapterImpl(
     private val rateLimitPerSec = properties.rateLimitPerSec
     private val parallelRequests = properties.parallelRequests
 
-    private val bucket = DeadlineAwareLeakyBucket(
-        rate = REQUESTS_PER_WINDOW,
-        window = RATE_WINDOW,
-        processingTime = properties.averageProcessingTime + ADMISSION_MARGIN,
-    )
+    private val attemptTimeout = properties.averageProcessingTime.multipliedBy(2) + ATTEMPT_TIMEOUT_MARGIN
+
+    private val bucket = rateLimiter(rateLimitPerSec, attemptTimeout + ADMISSION_MARGIN)
     private val ongoingWindow = OngoingWindow(parallelRequests)
     private val retryPolicy = PaymentRetryPolicy(MAX_ATTEMPTS, bucket)
 
@@ -91,6 +91,7 @@ class PaymentExternalSystemAdapterImpl(
         serviceName = serviceName,
         token = token,
         accountName = accountName,
+        attemptTimeout = attemptTimeout,
         metrics = metrics,
         client = httpClient,
     )
@@ -152,6 +153,10 @@ class PaymentExternalSystemAdapterImpl(
                         metrics.recordRetryableAttemptFailure()
                         handleRetryableFailure(payment, error)
                     }
+                    is DeadlineExceededException -> {
+                        metrics.recordAttemptRejectedByDeadline()
+                        completePayment(payment, success = false, reason = error.message)
+                    }
                     else -> {
                         metrics.recordPermanentAttemptFailure()
                         completePayment(payment, success = false, reason = error.message)
@@ -197,6 +202,16 @@ class PaymentExternalSystemAdapterImpl(
 
     private fun completePayment(payment: Payment, success: Boolean, reason: String? = null) {
         lifecycleRecorder.recordPaymentCompleted(payment.id, payment.transactionId, success, reason)
+    }
+
+    private fun rateLimiter(rateLimitPerSec: Int, processingTime: Duration): DeadlineAwareLeakyBucket {
+        val perWindow = minOf(MAX_REQUESTS_PER_WINDOW, rateLimitPerSec / 20)
+        if (perWindow < MIN_REQUESTS_PER_WINDOW) {
+            return DeadlineAwareLeakyBucket(rateLimitPerSec, PROVIDER_WINDOW, processingTime)
+        }
+        val rest = (rateLimitPerSec - perWindow).toLong()
+        val windowMs = (PROVIDER_WINDOW.toMillis() * perWindow + rest - 1) / rest
+        return DeadlineAwareLeakyBucket(perWindow, Duration.ofMillis(windowMs), processingTime)
     }
 
     override fun price() = properties.price
