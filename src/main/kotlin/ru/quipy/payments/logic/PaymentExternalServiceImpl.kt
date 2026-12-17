@@ -2,6 +2,7 @@ package ru.quipy.payments.logic
 
 import io.micrometer.core.instrument.MeterRegistry
 import io.micrometer.core.instrument.binder.jvm.ExecutorServiceMetrics
+import org.eclipse.jetty.client.HttpClient
 import org.slf4j.LoggerFactory
 import ru.quipy.common.utils.DeadlineAwareLeakyBucket
 import ru.quipy.common.utils.NamedThreadFactory
@@ -11,11 +12,11 @@ import ru.quipy.payments.api.PaymentAggregate
 import ru.quipy.payments.metrics.PaymentAccountMetrics
 import java.time.Duration
 import java.util.*
+import java.util.concurrent.CompletionException
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.LinkedBlockingQueue
 import kotlin.concurrent.thread
-
 
 class PaymentExternalSystemAdapterImpl(
     private val properties: PaymentAccountProperties,
@@ -23,17 +24,17 @@ class PaymentExternalSystemAdapterImpl(
     paymentProviderHostPort: String,
     token: String,
     meterRegistry: MeterRegistry,
+    httpClient: HttpClient,
 ) : PaymentExternalSystemAdapter {
 
     companion object {
         val logger = LoggerFactory.getLogger(PaymentExternalSystemAdapter::class.java)
 
-        private val WINDOW_MARGIN = Duration.ofMillis(10)
-
-        private val ADMISSION_MARGIN = Duration.ofMillis(50)
-
+        private const val COMPLETION_THREADS = 24
+        private const val REQUESTS_PER_WINDOW = 21
         private const val MAX_ATTEMPTS = 4
-
+        private val RATE_WINDOW = Duration.ofMillis(20)
+        private val ADMISSION_MARGIN = Duration.ofMillis(50)
     }
 
     private val serviceName = properties.serviceName
@@ -42,13 +43,13 @@ class PaymentExternalSystemAdapterImpl(
     private val parallelRequests = properties.parallelRequests
 
     private val bucket = DeadlineAwareLeakyBucket(
-        rate = rateLimitPerSec,
-        window = Duration.ofSeconds(1) + WINDOW_MARGIN,
-        processingTime = PaymentProviderClient.ATTEMPT_TIMEOUT + ADMISSION_MARGIN,
+        rate = REQUESTS_PER_WINDOW,
+        window = RATE_WINDOW,
+        processingTime = properties.averageProcessingTime + ADMISSION_MARGIN,
     )
     private val ongoingWindow = OngoingWindow(parallelRequests)
     private val retryPolicy = PaymentRetryPolicy(MAX_ATTEMPTS, bucket)
-    private val lifecycleRecorder = PaymentLifecycleRecorder(paymentESService)
+
     private data class Payment(
         val id: UUID,
         val amount: Int,
@@ -60,18 +61,18 @@ class PaymentExternalSystemAdapterImpl(
     )
 
     private val queue = LinkedBlockingQueue<Payment>()
-    private val senders = ExecutorServiceMetrics.monitor(
+    private val completions = ExecutorServiceMetrics.monitor(
         meterRegistry,
         ThreadPoolExecutor(
-            parallelRequests,
-            parallelRequests,
+            COMPLETION_THREADS,
+            COMPLETION_THREADS,
             0L,
             TimeUnit.MILLISECONDS,
             LinkedBlockingQueue(parallelRequests),
-            NamedThreadFactory("payment-sender-$accountName"),
+            NamedThreadFactory("payment-completion-$accountName"),
             ThreadPoolExecutor.AbortPolicy(),
         ),
-        "payment-sender-$accountName",
+        "payment-completion-$accountName",
     )
 
     private val metrics = PaymentAccountMetrics(
@@ -81,14 +82,17 @@ class PaymentExternalSystemAdapterImpl(
         rateLimitPerSec = rateLimitPerSec,
         bucket = bucket,
         window = ongoingWindow,
+        queue = queue,
     )
 
+    private val lifecycleRecorder = PaymentLifecycleRecorder(paymentESService, meterRegistry)
     private val providerClient = PaymentProviderClient(
         hostPort = paymentProviderHostPort,
         serviceName = serviceName,
         token = token,
         accountName = accountName,
         metrics = metrics,
+        client = httpClient,
     )
 
     init {
@@ -107,82 +111,76 @@ class PaymentExternalSystemAdapterImpl(
 
     override fun cancelReservation() = bucket.cancelReservation()
 
-    override fun performPaymentAsync(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long) {
-        queue.put(
-            Payment(
-                id = paymentId,
-                amount = amount,
-                startedAt = paymentStartedAt,
-                deadline = deadline,
-                enqueuedAt = now(),
-                transactionId = UUID.randomUUID(),
-                attempt = 1,
-            )
-        )
+    override fun performPaymentAsync(
+        orderId: UUID,
+        paymentId: UUID,
+        amount: Int,
+        paymentStartedAt: Long,
+        deadline: Long,
+    ) {
+        val transactionId = UUID.randomUUID()
+        lifecycleRecorder.createAndSubmit(orderId, paymentId, transactionId, amount, paymentStartedAt, deadline)
+        queue.add(Payment(paymentId, amount, paymentStartedAt, deadline, now(), transactionId, attempt = 1))
     }
 
     private fun dispatchNext() {
         val payment = queue.take()
         ongoingWindow.acquire()
         var slotConsumed = false
-        try {
+        val response = try {
             val sentAt = bucket.awaitSlot()
             slotConsumed = true
             metrics.recordQueueWait(Duration.ofMillis(sentAt - payment.enqueuedAt))
-            senders.execute { executePayment(payment, sentAt) }
+            providerClient.process(payment.id, payment.amount, payment.transactionId, payment.deadline, payment.attempt)
         } catch (e: Exception) {
             ongoingWindow.release()
             if (!slotConsumed) bucket.cancelReservation()
             logger.error("[$accountName] Failed to dispatch payment ${payment.id}", e)
-            completePayment(payment, success = false, reason = "Failed to dispatch payment.")
-            if (e is InterruptedException) Thread.currentThread().interrupt()
-        }
-    }
-
-    private fun executePayment(payment: Payment, sentAt: Long) {
-        try {
-            submitPayment(payment, sentAt)
-        } catch (e: RetryablePaymentException) {
-            metrics.recordRetryableAttemptFailure()
-            handleRetryableFailure(payment, e)
-        } catch (e: PermanentPaymentException) {
-            metrics.recordPermanentAttemptFailure()
-            completePayment(payment, success = false, reason = e.message)
-        } finally {
-            ongoingWindow.release()
-        }
-    }
-
-    private fun submitPayment(payment: Payment, sentAt: Long) {
-        val skipped = sentAt >= payment.deadline
-        lifecycleRecorder.recordAttemptStarted(
-            paymentId = payment.id,
-            transactionId = payment.transactionId,
-            sentAt = sentAt,
-            startedAt = payment.startedAt,
-            success = !skipped,
-        )
-
-        if (skipped) {
-            metrics.recordAttemptRejectedByDeadline()
-            completePayment(payment, success = false, reason = "Deadline exceeded.")
+            completions.execute { completePayment(payment, success = false, reason = "Failed to dispatch payment.") }
             return
         }
 
-        providerClient.process(payment.id, payment.amount, payment.transactionId, payment.deadline, payment.attempt)
-        metrics.recordSuccessfulAttempt()
-        completePayment(payment, success = true)
+        response
+            .handleAsync({ _, failure ->
+                val error = if (failure is CompletionException) failure.cause else failure
+                when (error) {
+                    null -> {
+                        metrics.recordSuccessfulAttempt()
+                        completePayment(payment, success = true)
+                    }
+                    is RetryablePaymentException -> {
+                        metrics.recordRetryableAttemptFailure()
+                        handleRetryableFailure(payment, error)
+                    }
+                    else -> {
+                        metrics.recordPermanentAttemptFailure()
+                        completePayment(payment, success = false, reason = error.message)
+                    }
+                }
+            }, completions)
+            .whenComplete { _, _ -> ongoingWindow.release() }
+            .exceptionally { error -> logger.error("Failed to record payment ${payment.id}", error) }
     }
 
     private fun handleRetryableFailure(payment: Payment, error: RetryablePaymentException) {
         when (retryPolicy.reserveRetry(payment.attempt, payment.deadline)) {
             RetryDecision.RETRY_RESERVED -> {
                 metrics.recordRetryEnqueued()
-                logger.info(
+                logger.debug(
                     "[$accountName] Retrying payment ${payment.id}, txId: ${payment.transactionId}, " +
                         "next attempt: ${payment.attempt + 1}"
                 )
-                queue.put(payment.copy(attempt = payment.attempt + 1, enqueuedAt = now()))
+                try {
+                    val preparedAt = now()
+                    lifecycleRecorder.recordAttemptStarted(
+                        payment.id, payment.transactionId, preparedAt, payment.startedAt, preparedAt < payment.deadline,
+                    )
+                    queue.add(payment.copy(attempt = payment.attempt + 1, enqueuedAt = now()))
+                } catch (e: Exception) {
+                    bucket.cancelReservation()
+                    logger.error("Failed to prepare retry ${payment.id}", e)
+                    completePayment(payment, success = false, reason = "Failed to prepare retry.")
+                }
             }
 
             RetryDecision.REJECTED_DEADLINE -> {
@@ -206,7 +204,6 @@ class PaymentExternalSystemAdapterImpl(
     override fun isEnabled() = properties.enabled
 
     override fun name() = properties.accountName
-
 }
 
-public fun now() = System.currentTimeMillis()
+fun now() = System.currentTimeMillis()

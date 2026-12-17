@@ -4,6 +4,9 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule
 import com.fasterxml.jackson.module.kotlin.registerKotlinModule
 import io.micrometer.core.instrument.MeterRegistry
+import org.eclipse.jetty.client.HttpClient as JettyHttpClient
+import org.eclipse.jetty.http2.client.HTTP2Client
+import org.eclipse.jetty.http2.client.transport.HttpClientTransportOverHTTP2
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
@@ -16,10 +19,10 @@ import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.util.*
 
-
 @Configuration
 class PaymentAccountsConfig {
     companion object {
+        private const val HTTP_IDLE_TIMEOUT_MS = 60_000L
         private val javaClient = HttpClient.newBuilder().build()
         private val mapper = ObjectMapper().registerKotlinModule().registerModules(JavaTimeModule())
     }
@@ -36,8 +39,15 @@ class PaymentAccountsConfig {
     @Value("#{'\${payment.accounts}'.split(',')}")
     lateinit var allowedAccounts: List<String>
 
+    @Bean(initMethod = "start", destroyMethod = "stop")
+    fun paymentHttpClient() = JettyHttpClient(HttpClientTransportOverHTTP2(HTTP2Client())).apply {
+        idleTimeout = HTTP_IDLE_TIMEOUT_MS
+        isFollowRedirects = false
+    }
+
     @Bean
     fun accountAdapters(
+        paymentHttpClient: JettyHttpClient,
         paymentService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>,
         meterRegistry: MeterRegistry,
     ): List<PaymentExternalSystemAdapter> {
@@ -63,6 +73,7 @@ class PaymentAccountsConfig {
                     paymentProviderHostPort,
                     token,
                     meterRegistry,
+                    paymentHttpClient,
                 )
             }
     }

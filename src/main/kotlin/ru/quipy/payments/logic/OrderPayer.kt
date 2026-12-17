@@ -9,11 +9,11 @@ import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.stereotype.Service
 import ru.quipy.common.utils.NamedThreadFactory
-import ru.quipy.core.EventSourcingService
-import ru.quipy.payments.api.PaymentAggregate
+import ru.quipy.payments.metrics.P95
+import ru.quipy.payments.metrics.P99
 import java.util.*
-import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
@@ -21,28 +21,29 @@ import java.util.concurrent.TimeUnit
 class OrderPayer(meterRegistry: MeterRegistry) {
 
     companion object {
+        private const val SUBMISSION_THREADS = 24
+        private const val SUBMISSION_QUEUE_CAPACITY = 8_000
+        private const val QUEUE_FULL_RETRY_DELAY_MS = 1_000L
+
         val logger: Logger = LoggerFactory.getLogger(OrderPayer::class.java)
     }
-
-    @Autowired
-    private lateinit var paymentESService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>
 
     @Autowired
     private lateinit var paymentService: PaymentService
 
     private val paymentExecutor = ThreadPoolExecutor(
-        50,
-        50,
+        SUBMISSION_THREADS,
+        SUBMISSION_THREADS,
         0L,
         TimeUnit.MILLISECONDS,
-        LinkedBlockingQueue(8_000),
+        LinkedBlockingQueue(SUBMISSION_QUEUE_CAPACITY),
         NamedThreadFactory("payment-submission-executor"),
         ThreadPoolExecutor.AbortPolicy()
     ).let { executor ->
         listOf("executor", "executor.idle").forEach { name ->
             Timer.builder(name)
                 .tag("name", "payment-submission")
-                .publishPercentiles(0.95, 0.99)
+                .publishPercentiles(P95, P99)
                 .register(meterRegistry)
         }
         ExecutorServiceMetrics.monitor(meterRegistry, executor, "payment-submission")
@@ -62,12 +63,7 @@ class OrderPayer(meterRegistry: MeterRegistry) {
         try {
             paymentExecutor.execute {
                 try {
-                    val createdEvent = paymentESService.create {
-                        it.create(paymentId, orderId, amount)
-                    }
-                    logger.trace("Payment ${createdEvent.paymentId} for order $orderId created.")
-
-                    paymentService.submitPaymentRequest(paymentId, amount, createdAt, deadline)
+                    paymentService.submitPaymentRequest(orderId, paymentId, amount, createdAt, deadline)
                 } catch (e: Exception) {
                     paymentService.cancelReservation()
                     if (e is InterruptedException) Thread.currentThread().interrupt()
@@ -77,7 +73,7 @@ class OrderPayer(meterRegistry: MeterRegistry) {
         } catch (e: RejectedExecutionException) {
             paymentService.cancelReservation()
             rejectedPayments.increment()
-            throw TooManyRequestsException(System.currentTimeMillis() + 1_000)
+            throw TooManyRequestsException(System.currentTimeMillis() + QUEUE_FULL_RETRY_DELAY_MS)
         }
         acceptedPayments.increment()
         return createdAt

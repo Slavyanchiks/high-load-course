@@ -9,6 +9,10 @@ import ru.quipy.common.utils.OngoingWindow
 import java.time.Duration
 import java.util.concurrent.TimeUnit
 
+private const val P50 = 0.50
+internal const val P95 = 0.95
+internal const val P99 = 0.99
+
 class PaymentAccountMetrics(
     val registry: MeterRegistry,
     val serviceName: String,
@@ -16,14 +20,20 @@ class PaymentAccountMetrics(
     rateLimitPerSec: Int,
     bucket: DeadlineAwareLeakyBucket,
     window: OngoingWindow,
+    queue: Collection<*>,
 ) {
     private val queueWaitTimer = Timer.builder("payment.queue.wait")
         .tag("service", serviceName)
         .tag("account", accountName)
-        .publishPercentiles(0.5, 0.95, 0.99)
+        .publishPercentiles(P50, P95, P99)
         .register(registry)
 
     init {
+        Gauge.builder("payment.queue.size", queue) { it.size.toDouble() }
+            .tag("service", serviceName)
+            .tag("account", accountName)
+            .register(registry)
+
         Gauge.builder("payment.external.inflight", window) { it.inFlight().toDouble() }
             .tag("service", serviceName)
             .tag("account", accountName)
@@ -50,7 +60,7 @@ class PaymentAccountMetrics(
     private val responseTime = Timer.builder("payment.external.response.time")
         .tag("service", serviceName)
         .tag("account", accountName)
-        .publishPercentiles(0.95)
+        .publishPercentiles(P95)
         .withRegistry(registry)
 
     private val sentRetries = counter("payment.external.retry", "sent")
@@ -83,3 +93,8 @@ class PaymentAccountMetrics(
         .tag("outcome", outcome)
         .register(registry)
 }
+
+internal fun MeterRegistry.eventTimer(operation: String): Timer = Timer.builder("payment.event.duration")
+    .tag("operation", operation)
+    .publishPercentiles(P95)
+    .register(this)

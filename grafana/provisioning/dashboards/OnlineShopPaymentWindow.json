@@ -101,7 +101,7 @@
               "transformations": []
             }
           },
-          "description": "Сколько запросов в секунду получает слот в окне и уходит дальше к rate limiter.",
+          "description": "Число запросов в секунду, которым ограничитель скорости разрешил отправку.",
           "id": 10,
           "links": [],
           "title": "Пропускная способность",
@@ -259,7 +259,7 @@
               "transformations": []
             }
           },
-          "description": "inflight упирается в parallelRequests → узкое место — параллельность; растущий waiting → очередь копится.",
+          "description": "inflight учитывает обращения к провайдеру и обработку ответов до записи результата. waiting показывает число зарезервированных попыток до отправки.",
           "id": 7,
           "links": [],
           "title": "В платёжной системе vs ожидают",
@@ -754,25 +754,7 @@
               "fieldConfig": {
                 "defaults": {
                   "unit": "s",
-                  "min": 0,
-                  "thresholds": {
-                    "mode": "absolute",
-                    "steps": [
-                      {
-                        "color": "green",
-                        "value": null
-                      },
-                      {
-                        "color": "orange",
-                        "value": 1.3
-                      }
-                    ]
-                  },
-                  "custom": {
-                    "thresholdsStyle": {
-                      "mode": "dashed"
-                    }
-                  }
+                  "min": 0
                 },
                 "overrides": []
               },
@@ -924,7 +906,7 @@
                       "group": "prometheus",
                       "kind": "DataQuery",
                       "spec": {
-                        "expr": "100 * rate(executor_seconds_sum{name=~\"payment-sender-${account:regex}\"}[30s]) / executor_pool_max_threads{name=~\"payment-sender-${account:regex}\"}",
+                        "expr": "100 * rate(executor_seconds_sum{name=~\"payment-completion-${account:regex}\"}[30s]) / executor_pool_max_threads{name=~\"payment-completion-${account:regex}\"}",
                         "instant": false,
                         "legendFormat": "{{name}} · {{instance}}",
                         "range": true
@@ -942,7 +924,7 @@
           "description": "100 × rate(executor_seconds_sum[30s]) / executor_pool_max_threads. Среднее время занятости завершёнными задачами относительно настроенного числа потоков. Например, 100 задач/с по 5 мс при 50 потоках дают 1% загрузки. Считается вся длительность задачи, включая I/O; это не загрузка CPU. Снимки activeCount не используются. Нужны минимум два сбора Prometheus; на старте/финише теста возможны переходные значения из-за окна и учёта задач при завершении. Фильтр аккаунта применяется к имени пула.",
           "id": 15,
           "links": [],
-          "title": "Отправка · загрузка пула за 30 с",
+          "title": "Обработка ответов · загрузка пула за 30 с",
           "vizConfig": {
             "group": "timeseries",
             "kind": "VizConfig",
@@ -1328,7 +1310,7 @@
                       "group": "prometheus",
                       "kind": "DataQuery",
                       "spec": {
-                        "expr": "executor_pool_size_threads{name=~\"payment-submission|payment-sender-${account:regex}\"}",
+                        "expr": "executor_pool_size_threads{name=~\"payment-submission|payment-completion-${account:regex}\"}",
                         "instant": false,
                         "legendFormat": "{{name}} · {{instance}}",
                         "range": true
@@ -1343,7 +1325,7 @@
               "transformations": []
             }
           },
-          "description": "Встроенный getPoolSize(): число существующих потоков, включая простаивающие. Сравнивать с загрузкой и скоростью выполнения задач. Фильтр аккаунта применяется только к пулу отправки.",
+          "description": "Встроенный getPoolSize(): число существующих потоков, включая простаивающие. Сравнивать с загрузкой и скоростью выполнения задач. Фильтр аккаунта применяется только к пулу обработки ответов.",
           "id": 18,
           "links": [],
           "title": "Пулы · созданные потоки",
@@ -1444,7 +1426,7 @@
                       "group": "prometheus",
                       "kind": "DataQuery",
                       "spec": {
-                        "expr": "rate(executor_completed_tasks_total{name=~\"payment-submission|payment-sender-${account:regex}\"}[30s])",
+                        "expr": "rate(executor_completed_tasks_total{name=~\"payment-submission|payment-completion-${account:regex}\"}[30s])",
                         "instant": false,
                         "legendFormat": "{{name}} · {{instance}}",
                         "range": true
@@ -1459,7 +1441,7 @@
               "transformations": []
             }
           },
-          "description": "rate(getCompletedTaskCount()[30s]): число завершённых задач в секунду, включая задачи с ошибками. Подготовка и отправка показаны отдельно. Это не число успешных оплат: повторная попытка — ещё одна задача отправки. Нужны минимум два сбора Prometheus.",
+          "description": "rate(getCompletedTaskCount()[30s]): число завершённых задач в секунду, включая задачи с ошибками. Подготовка и обработка ответов показаны отдельно. Нужны минимум два сбора Prometheus.",
           "id": 19,
           "links": [],
           "title": "Пулы · завершённые задачи/с",
@@ -1540,6 +1522,134 @@
             },
             "version": "13.2.2"
           }
+        }
+      },
+      "panel-20": {
+        "kind": "Panel",
+        "spec": {
+          "id": 20,
+          "title": "Платежи в очереди на отправку",
+          "data": {
+            "kind": "QueryGroup",
+            "spec": {
+              "queries": [
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "hidden": false,
+                    "query": {
+                      "datasource": {
+                        "name": "PBFA97CFB590B2093"
+                      },
+                      "group": "prometheus",
+                      "kind": "DataQuery",
+                      "spec": {
+                        "expr": "payment_queue_size{account=~\"$account\"}",
+                        "instant": false,
+                        "legendFormat": "{{account}}",
+                        "range": true
+                      },
+                      "version": "v0"
+                    },
+                    "refId": "A"
+                  }
+                }
+              ],
+              "queryOptions": {},
+              "transformations": []
+            }
+          },
+          "vizConfig": {
+            "kind": "VizConfig",
+            "group": "timeseries",
+            "version": "13.2.2",
+            "spec": {
+              "fieldConfig": {
+                "defaults": {
+                  "unit": "short",
+                  "min": 0
+                },
+                "overrides": []
+              },
+              "options": {}
+            }
+          },
+          "links": []
+        }
+      },
+      "panel-21": {
+        "kind": "Panel",
+        "spec": {
+          "id": 21,
+          "title": "Запись событий платежа",
+          "description": "Создание платежа и первая попытка записываются вместе. Время общей записи входит в create и submit, поэтому эти значения нельзя складывать. При повторной попытке обновляется только submit. Запись результата измеряется отдельно в complete.",
+          "data": {
+            "kind": "QueryGroup",
+            "spec": {
+              "queries": [
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "hidden": false,
+                    "query": {
+                      "datasource": {
+                        "name": "PBFA97CFB590B2093"
+                      },
+                      "group": "prometheus",
+                      "kind": "DataQuery",
+                      "spec": {
+                        "expr": "payment_event_duration_seconds{quantile=\"0.95\"}",
+                        "instant": false,
+                        "legendFormat": "p95 · {{operation}}",
+                        "range": true
+                      },
+                      "version": "v0"
+                    },
+                    "refId": "A"
+                  }
+                },
+                {
+                  "kind": "PanelQuery",
+                  "spec": {
+                    "hidden": false,
+                    "query": {
+                      "datasource": {
+                        "name": "PBFA97CFB590B2093"
+                      },
+                      "group": "prometheus",
+                      "kind": "DataQuery",
+                      "spec": {
+                        "expr": "rate(payment_event_duration_seconds_sum[30s]) / rate(payment_event_duration_seconds_count[30s])",
+                        "instant": false,
+                        "legendFormat": "среднее · {{operation}}",
+                        "range": true
+                      },
+                      "version": "v0"
+                    },
+                    "refId": "B"
+                  }
+                }
+              ],
+              "queryOptions": {},
+              "transformations": []
+            }
+          },
+          "vizConfig": {
+            "kind": "VizConfig",
+            "group": "timeseries",
+            "version": "13.2.2",
+            "spec": {
+              "fieldConfig": {
+                "defaults": {
+                  "unit": "s",
+                  "min": 0
+                },
+                "overrides": []
+              },
+              "options": {}
+            }
+          },
+          "links": []
         }
       }
     },
@@ -1673,6 +1783,32 @@
                         "width": 12,
                         "x": 12,
                         "y": 0
+                      }
+                    },
+                    {
+                      "kind": "GridLayoutItem",
+                      "spec": {
+                        "element": {
+                          "kind": "ElementReference",
+                          "name": "panel-20"
+                        },
+                        "height": 9,
+                        "width": 12,
+                        "x": 0,
+                        "y": 9
+                      }
+                    },
+                    {
+                      "kind": "GridLayoutItem",
+                      "spec": {
+                        "element": {
+                          "kind": "ElementReference",
+                          "name": "panel-21"
+                        },
+                        "height": 9,
+                        "width": 12,
+                        "x": 12,
+                        "y": 9
                       }
                     }
                   ]

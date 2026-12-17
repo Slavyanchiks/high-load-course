@@ -3,18 +3,14 @@ package ru.quipy.payments.logic
 import com.fasterxml.jackson.core.JsonProcessingException
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.module.kotlin.registerKotlinModule
-import okhttp3.OkHttpClient
-import okhttp3.Protocol
-import okhttp3.Request
-import okhttp3.RequestBody
-import okhttp3.Response
-import okhttp3.RequestBody.Companion.toRequestBody
-import org.slf4j.LoggerFactory
+import org.eclipse.jetty.client.CompletableResponseListener
+import org.eclipse.jetty.client.ContentResponse
+import org.eclipse.jetty.client.HttpClient
+import org.eclipse.jetty.http.HttpStatus
 import ru.quipy.payments.metrics.PaymentAccountMetrics
-import java.io.IOException
-import java.net.SocketTimeoutException
 import java.time.Duration
 import java.util.UUID
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 
 internal class PaymentProviderClient(
@@ -23,22 +19,20 @@ internal class PaymentProviderClient(
     private val token: String,
     private val accountName: String,
     private val metrics: PaymentAccountMetrics,
+    private val client: HttpClient,
 ) {
     companion object {
-        private val logger = LoggerFactory.getLogger(PaymentProviderClient::class.java)
-        private val emptyBody: RequestBody = ByteArray(0).toRequestBody(null)
         private val mapper = ObjectMapper().registerKotlinModule()
-
-        val ATTEMPT_TIMEOUT: Duration = Duration.ofMillis(1300)
-
         private const val TEMPORARY_ERROR = "Temporary error"
-        private val RETRYABLE_HTTP_STATUSES = setOf(408, 429, 500, 502, 503, 504)
+        private val RETRYABLE_HTTP_STATUSES = setOf(
+            HttpStatus.REQUEST_TIMEOUT_408,
+            HttpStatus.TOO_MANY_REQUESTS_429,
+            HttpStatus.INTERNAL_SERVER_ERROR_500,
+            HttpStatus.BAD_GATEWAY_502,
+            HttpStatus.SERVICE_UNAVAILABLE_503,
+            HttpStatus.GATEWAY_TIMEOUT_504,
+        )
     }
-
-    private val client = OkHttpClient.Builder()
-        .retryOnConnectionFailure(false)
-        .protocols(listOf(Protocol.H2_PRIOR_KNOWLEDGE))
-        .build()
 
     fun process(
         paymentId: UUID,
@@ -46,66 +40,47 @@ internal class PaymentProviderClient(
         transactionId: UUID,
         deadline: Long,
         attempt: Int,
-    ): ExternalSysResponse {
-        logger.info("[$accountName] Submit: $paymentId, txId: $transactionId")
-
-        val request = Request.Builder()
-            .url(
-                "http://$hostPort/external/process" +
-                    "?serviceName=$serviceName" +
-                    "&token=$token" +
-                    "&accountName=$accountName" +
-                    "&transactionId=$transactionId" +
-                    "&paymentId=$paymentId" +
-                    "&amount=$amount&timeout=$ATTEMPT_TIMEOUT"
-            )
-            .post(emptyBody)
-            .build()
-
-        return try {
-            executeHttpRequest(request, deadline, attempt).use { response ->
-                val responseBody = response.body?.string()
-                if (!response.isSuccessful) {
-                    val message = "HTTP ${response.code}: $responseBody"
-                    if (response.code in RETRYABLE_HTTP_STATUSES) {
-                        throw RetryablePaymentException(message)
-                    }
-                    throw PermanentPaymentException(message)
-                }
-
-                val body = mapper.readValue(
-                    responseBody ?: throw PermanentPaymentException("Empty payment provider response."),
-                    ExternalSysResponse::class.java,
-                )
-                logger.info(
-                    "[$accountName] Payment processed for txId: $transactionId, payment: $paymentId, " +
-                        "succeeded: ${body.result}, message: ${body.message}"
-                )
-
-                if (!body.result) {
-                    if (body.message == TEMPORARY_ERROR) {
-                        throw RetryablePaymentException(body.message)
-                    }
-                    throw PermanentPaymentException(body.message ?: "Payment rejected.")
-                }
-
-                body
-            }
-        } catch (e: JsonProcessingException) {
-            throw PermanentPaymentException("Invalid payment provider response.", e)
-        } catch (e: SocketTimeoutException) {
-            throw RetryablePaymentException("Request timeout.", e)
-        } catch (e: IOException) {
-            throw RetryablePaymentException(e.message ?: "Transport error.", e)
+    ): CompletableFuture<ExternalSysResponse> {
+        val remaining = deadline - now()
+        if (remaining <= 0) {
+            metrics.recordAttemptRejectedByDeadline()
+            return CompletableFuture.failedFuture(PermanentPaymentException("Deadline exceeded."))
         }
-    }
-
-    private fun executeHttpRequest(request: Request, deadline: Long, attempt: Int): Response {
-        val call = client.newCall(request)
-        call.timeout().timeout((deadline - now()).coerceAtLeast(1), TimeUnit.MILLISECONDS)
+        val request = client.POST("http://$hostPort/external/process")
+            .param("serviceName", serviceName)
+            .param("token", token)
+            .param("accountName", accountName)
+            .param("transactionId", transactionId.toString())
+            .param("paymentId", paymentId.toString())
+            .param("amount", amount.toString())
+            .param("timeout", Duration.ofMillis(remaining).toString())
+            .timeout(remaining, TimeUnit.MILLISECONDS)
 
         if (attempt > 1) metrics.recordRetrySent()
         val started = System.nanoTime()
-        return call.execute().also { metrics.recordResponseTime(it.code, System.nanoTime() - started) }
+        return CompletableResponseListener(request).send().handle { response, failure ->
+            if (failure != null) throw RetryablePaymentException("Provider request failed", failure)
+            metrics.recordResponseTime(response.status, System.nanoTime() - started)
+            parseResponse(response)
+        }
+    }
+
+    private fun parseResponse(response: ContentResponse): ExternalSysResponse {
+        if (!HttpStatus.isSuccess(response.status)) {
+            val message = "HTTP ${response.status}"
+            if (response.status in RETRYABLE_HTTP_STATUSES) throw RetryablePaymentException(message)
+            throw PermanentPaymentException(message)
+        }
+
+        val body = try {
+            mapper.readValue(response.content, ExternalSysResponse::class.java)
+        } catch (e: JsonProcessingException) {
+            throw PermanentPaymentException("Invalid payment provider response.", e)
+        }
+        if (!body.result) {
+            if (body.message == TEMPORARY_ERROR) throw RetryablePaymentException(body.message)
+            throw PermanentPaymentException(body.message ?: "Payment rejected.")
+        }
+        return body
     }
 }

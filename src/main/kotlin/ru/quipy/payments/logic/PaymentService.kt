@@ -3,6 +3,8 @@ package ru.quipy.payments.logic
 import java.time.Duration
 import java.util.*
 
+private val DEFAULT_PROCESSING_TIME = Duration.ofSeconds(11)
+
 interface PaymentService {
     fun tryReserve(deadline: Long): Long?
 
@@ -11,7 +13,13 @@ interface PaymentService {
     /**
      * Отправить запрос на оплату во внешний сервис.
      */
-    fun submitPaymentRequest(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long)
+    fun submitPaymentRequest(
+        orderId: UUID,
+        paymentId: UUID,
+        amount: Int,
+        paymentStartedAt: Long,
+        deadline: Long,
+    )
 }
 
 /**
@@ -25,7 +33,13 @@ interface PaymentExternalSystemAdapter {
 
     fun cancelReservation()
 
-    fun performPaymentAsync(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long)
+    fun performPaymentAsync(
+        orderId: UUID,
+        paymentId: UUID,
+        amount: Int,
+        paymentStartedAt: Long,
+        deadline: Long,
+    )
 
     fun name(): String
 
@@ -43,7 +57,7 @@ data class PaymentAccountProperties(
     val parallelRequests: Int,
     val rateLimitPerSec: Int,
     val price: Int,
-    val averageProcessingTime: Duration = Duration.ofSeconds(11),
+    val averageProcessingTime: Duration = DEFAULT_PROCESSING_TIME,
     val enabled: Boolean,
 )
 
