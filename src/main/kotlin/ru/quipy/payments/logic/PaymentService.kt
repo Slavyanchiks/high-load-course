@@ -3,21 +3,43 @@ package ru.quipy.payments.logic
 import java.time.Duration
 import java.util.*
 
+private val DEFAULT_PROCESSING_TIME = Duration.ofSeconds(11)
+
 interface PaymentService {
+    fun tryReserve(deadline: Long): Long?
+
+    fun cancelReservation()
+
     /**
-     * Submit payment request to some external service.
+     * Отправить запрос на оплату во внешний сервис.
      */
-    fun submitPaymentRequest(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long)
+    fun submitPaymentRequest(
+        orderId: UUID,
+        paymentId: UUID,
+        amount: Int,
+        paymentStartedAt: Long,
+        deadline: Long,
+    )
 }
 
 /**
- * Adapter for external payment system. Represents the account in the external system.
+ * Адаптер внешней платежной системы. Представляет аккаунт во внешней системе.
  *
- * !!! You can extend the interface with additional methods if needed. !!!
+ * !!! При необходимости интерфейс можно расширять дополнительными методами. !!!
 
  */
 interface PaymentExternalSystemAdapter {
-    fun performPaymentAsync(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long)
+    fun tryReserve(deadline: Long): Long?
+
+    fun cancelReservation()
+
+    fun performPaymentAsync(
+        orderId: UUID,
+        paymentId: UUID,
+        amount: Int,
+        paymentStartedAt: Long,
+        deadline: Long,
+    )
 
     fun name(): String
 
@@ -27,7 +49,7 @@ interface PaymentExternalSystemAdapter {
 }
 
 /**
- * Describes properties of payment-provider accounts.
+ * Свойства аккаунтов провайдера оплаты.
  */
 data class PaymentAccountProperties(
     val serviceName: String,
@@ -35,12 +57,12 @@ data class PaymentAccountProperties(
     val parallelRequests: Int,
     val rateLimitPerSec: Int,
     val price: Int,
-    val averageProcessingTime: Duration = Duration.ofSeconds(11),
+    val averageProcessingTime: Duration = DEFAULT_PROCESSING_TIME,
     val enabled: Boolean,
 )
 
 /**
- * Describes response from external service.
+ * Ответ внешнего сервиса.
  */
 class ExternalSysResponse(
     val transactionId: String,
